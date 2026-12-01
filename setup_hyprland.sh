@@ -44,6 +44,7 @@ if [ $? -eq 0 ]; then
     #cargo install wlr-chooser
 
     wget -P ~/.local/bin https://github.com/sasungeee/hyprsharepicker/releases/latest/download/hyprsharepicker-linux-x86_64.AppImage
+    chmod +x ~/.local/bin/hyprsharepicker-linux-x86_64.AppImage
 
     mkdir /tmp/bibata/
     curl -L https://github.com/ful1e5/Bibata_Cursor/releases/latest/download/Bibata-Modern-Classic.tar.xz -o /tmp/bibata/Bibata-Modern-Classic.tar.xz
