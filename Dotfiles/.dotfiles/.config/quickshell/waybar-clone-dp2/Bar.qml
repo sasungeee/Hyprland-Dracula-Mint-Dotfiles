@@ -9,6 +9,30 @@ import Quickshell.Services.Mpris
 
 Item {
     id: root
+    focus: anyMenuOpen || keyboardInputRequested || keyboardFocusReleasePending
+    Keys.onPressed: function(event) {
+        // Keyboard navigation fallback when the panel itself has focus. The
+        // search field handles these keys first whenever it has active focus.
+        if (root.appLauncherExpansionOpen) {
+            if (event.key === Qt.Key_Down) {
+                root.moveLauncherSelection(1);
+                event.accepted = true;
+                return;
+            } else if (event.key === Qt.Key_Up) {
+                root.moveLauncherSelection(-1);
+                event.accepted = true;
+                return;
+            } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                root.launchSelectedApplication(null);
+                event.accepted = true;
+                return;
+            }
+        }
+        if (event.key === Qt.Key_Escape && (root.anyMenuOpen || root.batteryExpansionOpen || root.musicPreviewOpen)) {
+            root.closeAllPopups();
+            event.accepted = true;
+        }
+    }
 
     readonly property color barBg: "#1e1f29"
     readonly property color groupBg: "#2a2c39"
@@ -17,15 +41,47 @@ Item {
     readonly property color onlineColor: "#a6e3a1"
     readonly property color emptyColor: "#878887"
 
-    property string clockText: Qt.formatDateTime(new Date(), "hh:mm:ss")
+    readonly property string clockText: Qt.formatDateTime(barClock.date, maxSaverActive ? "hh:mm" : "hh:mm:ss")
     property var targetScreen: null
     property var shellWindow: null
     property bool keyboardInputRequested: false
+    property bool keyboardFocusReleasePending: false
     readonly property var targetMonitor: targetScreen ? Hyprland.monitorFor(targetScreen) : null
     property var batteryFields: batteryPoll.value.split("|")
     property int batteryPercent: Math.max(0, parseInt(batteryFields[0] || "0"))
     property string batteryState: batteryFields.length > 1 ? batteryFields[1] : "unknown"
     property string batteryTime: batteryFields.length > 2 ? batteryFields.slice(2).join("|") : ""
+    readonly property var powerProfileInfo: {
+        try {
+            return JSON.parse(powerProfilesPoll.value || "{}");
+        } catch (error) {
+            return { profile: "unavailable", available: [], error: "" };
+        }
+    }
+    property string pendingPowerProfile: ""
+    readonly property var powerProfileOptions: {
+        var available = powerProfileInfo.available || [];
+        return available.indexOf("power-saver") >= 0 ? ["max-saver"].concat(available) : available;
+    }
+    readonly property string effectivePowerProfile: pendingPowerProfile.length
+        ? pendingPowerProfile : String(powerProfileInfo.profile || "unavailable")
+    readonly property bool maxSaverActive: powerProfileInfo.profile === "max-saver"
+    readonly property bool idleManagementActive: idlePoll.value.trim() === "󰾪"
+    onPowerProfileInfoChanged: {
+        if (pendingPowerProfile.length && powerProfileInfo.profile === pendingPowerProfile) {
+            pendingPowerProfile = "";
+            powerProfileConfirmTimer.stop();
+        }
+    }
+    readonly property string conservationMode: String(conservationPoll.value || "").trim()
+    readonly property var audioStreams: {
+        try {
+            var parsed = JSON.parse(audioStreamsPoll.value || "[]");
+            return Array.isArray(parsed) ? parsed : [];
+        } catch (error) {
+            return [];
+        }
+    }
     property var volumeFields: volumePoll.value.split("|")
     readonly property int volumePercent: audioSink && audioSink.audio
         ? Math.round(audioSink.audio.volume * 100)
@@ -38,19 +94,12 @@ Item {
     readonly property var audioSink: Pipewire.defaultAudioSink
     readonly property var audioSource: Pipewire.defaultAudioSource
     readonly property int brightnessPercentValue: Math.max(0, Math.min(100, parseInt(backlightPoll.value || "0")))
-    readonly property int playbackStreamCount: {
-        var nodes = Pipewire.nodes.values;
-        var count = 0;
-        for (var i = 0; i < nodes.length; ++i) {
-            var node = nodes[i];
-            if (node && node.isStream && !node.isSink && node.audio !== null)
-                count++;
-        }
-        return count;
-    }
+    readonly property int playbackStreamCount: audioStreams.length
     property int volumeWheelRemainder: 0
     property int brightnessWheelRemainder: 0
     property bool batteryExpansionOpen: false
+    property bool batterySettingsOpen: false
+    property string batteryActionMessage: ""
     property bool calendarExpansionOpen: false
     property bool calculatorExpansionOpen: false
     property bool powerExpansionOpen: false
@@ -60,6 +109,9 @@ Item {
     property bool bluetoothExpansionOpen: false
     property bool networkExpansionOpen: false
     property bool appLauncherExpansionOpen: false
+    readonly property bool anyMenuOpen: batterySettingsOpen || calendarExpansionOpen || calculatorExpansionOpen
+        || powerExpansionOpen || brightnessExpansionOpen || volumeExpansionOpen
+        || bluetoothExpansionOpen || networkExpansionOpen || appLauncherExpansionOpen
     property string launcherQuery: ""
     property var launcherApps: []
     property string launcherAppsOutput: ""
@@ -69,6 +121,16 @@ Item {
     property bool launcherWheelSelectionLock: false
     property string launcherLoadError: ""
     property var networkState: ({ wifiEnabled: false, connected: false, activeSsid: "", activeConnection: "", activeType: "", wifiDevice: "", wifiConnected: false, networks: [], error: "" })
+    readonly property var selectedWifiNetwork: {
+        var networks = networkState.networks || [];
+        for (var i = 0; i < networks.length; ++i) {
+            if (networks[i] && networks[i].ssid === networkSelectedSsid)
+                return networks[i];
+        }
+        return null;
+    }
+    readonly property bool networkSelectedSaved: !!selectedWifiNetwork && !!selectedWifiNetwork.saved
+    readonly property bool networkSelectedPasswordSaved: !!selectedWifiNetwork && !!selectedWifiNetwork.passwordSaved
     property bool bluetoothAvailable: false
     property bool bluetoothPowered: false
     property bool bluetoothDiscovering: false
@@ -76,6 +138,8 @@ Item {
     property string bluetoothMessage: ""
     property string bluetoothActionOutput: ""
     property string bluetoothActionError: ""
+    property string bluetoothScanCommandOutput: ""
+    property string bluetoothScanCommandError: ""
     // Prefer a currently playing MPRIS player; if none is playing, keep a controllable
     // player with metadata available so the click-open mixer can still resume it.
     readonly property var activeMediaPlayer: {
@@ -113,6 +177,10 @@ Item {
     property bool networkCommandFallback: false
     property string networkCommandSsid: ""
     property string networkCommandPassword: ""
+    property string wifiScanOutput: ""
+    property string wifiScanError: ""
+    property string forgetNetworkOutput: ""
+    property string forgetNetworkError: ""
     property var networkInfoWorking: ({})
     property string brightnessDraft: "0"
     property int pendingBrightnessPercent: -1
@@ -159,11 +227,11 @@ Item {
     readonly property real volumePopupWidth: volumeExpansion.width
     readonly property real volumePopupHeight: volumeExpansion.height
     readonly property bool volumePopupVisible: volumeExpansion.visible
-    readonly property real musicPreviewPopupX: panel.x + musicPreviewExpansion.x
-    readonly property real musicPreviewPopupY: panel.y + musicPreviewExpansion.y
-    readonly property real musicPreviewPopupWidth: musicPreviewExpansion.width
-    readonly property real musicPreviewPopupHeight: musicPreviewExpansion.height
-    readonly property bool musicPreviewPopupVisible: musicPreviewExpansion.visible
+    readonly property real musicPreviewPopupX: panel.x + volumeExpansion.x
+    readonly property real musicPreviewPopupY: panel.y + volumeExpansion.y
+    readonly property real musicPreviewPopupWidth: volumeExpansion.width
+    readonly property real musicPreviewPopupHeight: volumeExpansion.height
+    readonly property bool musicPreviewPopupVisible: volumeExpansion.visible && root.musicPreviewOpen && root.mediaAvailable
     readonly property real bluetoothPopupX: panel.x + bluetoothExpansion.x
     readonly property real bluetoothPopupY: panel.y + bluetoothExpansion.y
     readonly property real bluetoothPopupWidth: bluetoothExpansion.width
@@ -266,26 +334,121 @@ Item {
         }
     }
 
+    onAnyMenuOpenChanged: {
+        if (anyMenuOpen) {
+            keyboardFocusReleaseTimer.stop();
+            keyboardFocusReleasePending = false;
+            Qt.callLater(function() {
+                if (root.anyMenuOpen)
+                    root.forceActiveFocus();
+            });
+        }
+    }
+
+    function closeAllPopups() {
+        // Blur an editor before hiding it; keep OnDemand focus briefly so QtWayland
+        // can complete text-input deactivation before the layer request is removed.
+        releaseKeyboardInput();
+        batterySettingsOpen = false;
+        batteryExpansionOpen = false;
+        calendarExpansionOpen = false;
+        calculatorExpansionOpen = false;
+        powerExpansionOpen = false;
+        brightnessExpansionOpen = false;
+        volumeExpansionOpen = false;
+        musicPreviewOpen = false;
+        bluetoothExpansionOpen = false;
+        networkExpansionOpen = false;
+        appLauncherExpansionOpen = false;
+        keyboardInputRequested = false;
+        musicPreviewCloseTimer.stop();
+        launcherWheelUnlockTimer.stop();
+    }
+
+    function toggleBatterySettings() {
+        if (batterySettingsOpen) {
+            batterySettingsOpen = false;
+            batteryExpansionOpen = batteryMouse.containsMouse || batteryBubbleMouse.containsMouse;
+            return;
+        }
+        calendarExpansionOpen = false;
+        calculatorExpansionOpen = false;
+        powerExpansionOpen = false;
+        brightnessExpansionOpen = false;
+        volumeExpansionOpen = false;
+        musicPreviewOpen = false;
+        bluetoothExpansionOpen = false;
+        networkExpansionOpen = false;
+        appLauncherExpansionOpen = false;
+        batteryExpansionOpen = true;
+        batterySettingsOpen = true;
+        batteryActionMessage = "";
+        batteryCloseTimer.stop();
+    }
+
+    function setPowerProfile(profile) {
+        if (powerProfileOptions.indexOf(profile) < 0 || powerProfileSetProcess.running)
+            return;
+        batteryActionMessage = "";
+        pendingPowerProfile = profile;
+        powerProfileConfirmTimer.stop();
+        powerProfileSetProcess.command = ["python3", Quickshell.shellDir + "/../scripts/max-saver.py", profile];
+        powerProfileSetProcess.running = true;
+    }
+
+    function toggleConservationMode() {
+        if (conservationModeProcess.running || (conservationMode !== "0" && conservationMode !== "1"))
+            return;
+        batteryActionMessage = "";
+        var nextMode = conservationMode === "1" ? "0" : "1";
+        conservationModeProcess.command = ["bash", Quickshell.shellDir + "/scripts/set-conservation-mode.sh", nextMode];
+        conservationModeProcess.running = true;
+    }
+
+    function powerProfileLabel(profile) {
+        if (profile === "max-saver") return "Max Saver";
+        if (profile === "power-saver") return "Power saver";
+        if (profile === "balanced") return "Balanced";
+        if (profile === "performance") return "Performance";
+        return "Unavailable";
+    }
+
     onBrightnessPercentValueChanged: {
         if (!brightnessPercentInput.activeFocus)
             brightnessDraft = String(brightnessPercentValue);
     }
 
+    Timer {
+        id: keyboardFocusReleaseTimer
+        interval: 160
+        repeat: false
+        onTriggered: root.keyboardFocusReleasePending = false
+    }
+
+    function releaseKeyboardInput() {
+        if (!keyboardInputRequested)
+            return;
+        root.forceActiveFocus();
+        keyboardFocusReleasePending = true;
+        keyboardInputRequested = false;
+        keyboardFocusReleaseTimer.restart();
+    }
+
     onCalculatorExpansionOpenChanged: {
         if (!calculatorExpansionOpen)
-            keyboardInputRequested = false;
+            releaseKeyboardInput();
     }
     onBrightnessExpansionOpenChanged: {
         if (!brightnessExpansionOpen)
-            keyboardInputRequested = false;
+            releaseKeyboardInput();
     }
     onNetworkExpansionOpenChanged: {
         if (!networkExpansionOpen)
-            keyboardInputRequested = false;
+            releaseKeyboardInput();
     }
     onAppLauncherExpansionOpenChanged: {
         if (!appLauncherExpansionOpen)
-            keyboardInputRequested = false;
+            releaseKeyboardInput();
     }
     onLauncherQueryChanged: {
         if (launcherSearchInput && launcherSearchInput.text !== launcherQuery)
@@ -294,10 +457,8 @@ Item {
         launcherScrollStartIndex = 0;
     }
     onVolumeExpansionOpenChanged: {
-        if (volumeExpansionOpen) {
-            musicPreviewOpen = false;
+        if (volumeExpansionOpen)
             musicPreviewCloseTimer.stop();
-        }
     }
     onMediaAvailableChanged: {
         if (!mediaAvailable) {
@@ -315,10 +476,11 @@ Item {
     function toggleAppLauncher() {
         if (appLauncherExpansionOpen) {
             appLauncherExpansionOpen = false;
-            keyboardInputRequested = false;
+            releaseKeyboardInput();
             return;
         }
         // Keep only one interactive popup open at a time.
+        batterySettingsOpen = false;
         batteryExpansionOpen = false;
         calendarExpansionOpen = false;
         calculatorExpansionOpen = false;
@@ -361,21 +523,23 @@ Item {
         if (!app || !app.path)
             return;
         appLauncherExpansionOpen = false;
-        keyboardInputRequested = false;
-        appLaunchProcess.command = ["gio", "launch", String(app.path)];
+        releaseKeyboardInput();
+        launcherLoadError = "";
+        appLaunchProcess.command = ["python3", Quickshell.shellDir + "/scripts/launch-application.py", String(app.path)];
         appLaunchProcess.running = true;
     }
 
     function focusTextInput(inputItem, selectAllText) {
         if (!inputItem)
             return;
+        keyboardFocusReleaseTimer.stop();
+        keyboardFocusReleasePending = false;
         keyboardInputRequested = true;
-        // Let PanelWindow update WlrLayershell.keyboardFocus first, then ask
-        // the compositor to activate the surface and put focus in the editor.
+        // Let PanelWindow update WlrLayershell.keyboardFocus first, then focus the editor.
         Qt.callLater(function() {
-            if (!root.keyboardInputRequested || !root.shellWindow)
+            if (!root.keyboardInputRequested)
                 return;
-            root.shellWindow.requestActivate();
+            // OnDemand focus is enabled for the open popup; focus the requested editor.
             inputItem.forceActiveFocus();
             if (selectAllText) {
                 inputItem.selectAll();
@@ -618,8 +782,15 @@ Item {
         if (!node)
             return "Приложение";
         var props = node.properties || {};
-        var appName = props["application.name"] || props["media.name"] || "";
-        return node.nickname || node.description || appName || node.name || "Приложение";
+        var appName = props["application.name"]
+            || props["application.process.binary"]
+            || props["application.id"]
+            || props["media.name"]
+            || "";
+        var label = String(appName || node.nickname || node.description || node.name || "Приложение");
+        if (label.toLowerCase().indexOf("telegram") !== -1)
+            return "Telegram";
+        return label;
     }
 
     function adjustVolumeSteps(steps) {
@@ -645,9 +816,23 @@ Item {
             .replace(/<span\s+foreground=(['\"])(.*?)\1>/g, '<span style="color:$2">');
     }
 
+    readonly property int activeWifiSignal: {
+        var networks = networkState.networks || [];
+        for (var i = 0; i < networks.length; ++i) {
+            if (networks[i] && (networks[i].inUse || networks[i].ssid === networkState.activeSsid))
+                return Math.max(0, Math.min(100, Number(networks[i].signal) || 0));
+        }
+        return 0;
+    }
     readonly property string networkModuleText: {
-        if (networkState.wifiConnected)
-            return "";
+        if (networkState.connected && networkState.activeType && networkState.activeType !== "wifi")
+            return "󰈀";
+        if (networkState.wifiConnected) {
+            if (activeWifiSignal >= 80) return "󰤨";
+            if (activeWifiSignal >= 60) return "󰤥";
+            if (activeWifiSignal >= 35) return "󰤢";
+            return "󰤟";
+        }
         if (networkState.connected)
             return "󰈀";
         return "󰖪";
@@ -711,14 +896,7 @@ Item {
     function toggleBluetoothScan() {
         if (!bluetoothAvailable || !bluetoothPowered)
             return;
-        if (bluetoothDiscovering) {
-            bluetoothScanStopTimer.stop();
-            runBluetoothAction(["scan", "off"]);
-        } else {
-            runBluetoothAction(["scan", "on"]);
-            bluetoothScanStopTimer.restart();
-        }
-        bluetoothRefreshTimer.restart();
+        requestBluetoothScan(bluetoothDiscovering || bluetoothScanCommandProcess.running ? false : true);
     }
 
     function activateBluetoothDevice(device) {
@@ -746,7 +924,7 @@ Item {
             activeMediaPlayer.next();
     }
     function canShowMusicPreview() {
-        return mediaPlaying && !volumeExpansionOpen && !batteryExpansionOpen
+        return mediaAvailable && !volumeExpansionOpen && !batteryExpansionOpen
             && !calendarExpansionOpen && !calculatorExpansionOpen && !powerExpansionOpen
             && !brightnessExpansionOpen && !networkExpansionOpen && !bluetoothExpansionOpen;
     }
@@ -799,9 +977,13 @@ Item {
             if (networkCommandPassword.length > 0) {
                 networkCommandProcess.command = ["nmcli", "--wait", "12", "device", "wifi", "connect", networkCommandSsid, "password", networkCommandPassword];
             } else {
-                // Prefer an already saved connection before attempting an open connection.
+                // Use the exact saved profile ID when one exists, even if the profile has a custom name.
+                var savedUuid = root.selectedWifiNetwork && root.selectedWifiNetwork.connectionUuid
+                    ? String(root.selectedWifiNetwork.connectionUuid) : "";
                 networkCommandFallback = true;
-                networkCommandProcess.command = ["nmcli", "--wait", "12", "connection", "up", "id", networkCommandSsid];
+                networkCommandProcess.command = savedUuid.length
+                    ? ["nmcli", "--wait", "12", "connection", "up", "uuid", savedUuid]
+                    : ["nmcli", "--wait", "12", "connection", "up", "id", networkCommandSsid];
             }
         } else if (args[0] === "disconnect") {
             if (!networkState.wifiDevice) {
@@ -815,6 +997,54 @@ Item {
             return;
         }
         networkCommandProcess.running = true;
+    }
+
+    function requestWifiScan() {
+        if (!networkState.wifiEnabled || wifiScanProcess.running)
+            return;
+        networkScanRequested = true;
+        wifiScanOutput = "";
+        wifiScanError = "";
+        networkState = Object.assign({}, networkState, { error: "Scanning for Wi-Fi networks…" });
+        wifiScanProcess.running = true;
+    }
+
+    function requestBluetoothScan(startScan) {
+        if (!bluetoothAvailable || !bluetoothPowered)
+            return;
+        if (startScan) {
+            if (bluetoothScanCommandProcess.running || bluetoothStopScanProcess.running)
+                return;
+            bluetoothScanCommandError = "";
+            bluetoothScanCommandOutput = "";
+            bluetoothScanCommandProcess.command = ["bluetoothctl", "--timeout", "15", "scan", "on"];
+            bluetoothDiscovering = true;
+            bluetoothScanStopTimer.restart();
+            bluetoothScanCommandProcess.running = true;
+        } else {
+            bluetoothScanStopTimer.stop();
+            // End the scan client's D-Bus session, then ask BlueZ to stop any remaining scan.
+            if (bluetoothScanCommandProcess.running)
+                bluetoothScanCommandProcess.running = false;
+            bluetoothDiscovering = false;
+            if (!bluetoothStopScanProcess.running) {
+                bluetoothStopScanProcess.command = ["bluetoothctl", "--timeout", "3", "scan", "off"];
+                bluetoothStopScanProcess.running = true;
+            }
+        }
+        bluetoothRefreshTimer.restart();
+    }
+
+    function forgetSelectedWifiNetwork() {
+        // Enable forgetting based on the selected SSID, not on whether the UI metadata
+        // refresh has successfully matched it to a saved profile. The helper performs
+        // the authoritative NetworkManager lookup and reports if no profile exists.
+        if (!networkSelectedSsid || forgetNetworkProcess.running)
+            return;
+        forgetNetworkError = "";
+        forgetNetworkOutput = "";
+        forgetNetworkProcess.command = ["python3", Quickshell.shellDir + "/scripts/forget-wifi-profile.py", networkSelectedSsid];
+        forgetNetworkProcess.running = true;
     }
 
     function refreshNetworkList(scan) {
@@ -850,8 +1080,11 @@ Item {
             networkInfoProcess.command = ["nmcli", "radio", "wifi"];
         } else if (networkInfoStage === 1) {
             networkInfoProcess.command = ["nmcli", "--terse", "--escape", "yes", "--fields", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"];
-        } else {
+        } else if (networkInfoStage === 2) {
             networkInfoProcess.command = ["nmcli", "--terse", "--escape", "yes", "--fields", "IN-USE,SSID,SECURITY,SIGNAL", "device", "wifi", "list", "--rescan", networkScanRequested ? "yes" : "no"];
+        } else {
+            // Read saved Wi-Fi profiles and whether a PSK exists; the PSK itself is never stored in QML state.
+            networkInfoProcess.command = ["python3", Quickshell.shellDir + "/scripts/saved-wifi-profiles.py"];
         }
         networkInfoProcess.running = true;
     }
@@ -893,6 +1126,10 @@ Item {
                         networkInfoWorking.activeConnection = connectionName || deviceName;
                         networkInfoWorking.activeType = deviceType;
                     }
+                    if (deviceType === "ethernet" || deviceType === "802-3-ethernet") {
+                        networkInfoWorking.activeConnection = connectionName || deviceName;
+                        networkInfoWorking.activeType = "ethernet";
+                    }
                 }
             }
             networkInfoStage = 2;
@@ -900,51 +1137,121 @@ Item {
             return;
         }
 
-        var bySsid = {};
-        if (exitCode === 0) {
-            for (var n = 0; n < lines.length; ++n) {
-                var row = splitNmcliFields(lines[n]);
-                if (row.length < 4)
-                    continue;
-                var inUse = String(row[0]).trim() === "*";
-                var ssid = String(row[1] || "");
-                var security = String(row[2] || "");
-                var signal = parseInt(row[3], 10);
-                if (!ssid || ssid === "--")
-                    continue;
-                if (isNaN(signal)) signal = 0;
-                signal = Math.max(0, Math.min(100, signal));
-                if (security === "--") security = "";
-                var item = { ssid: ssid, security: security, signal: signal, inUse: inUse, secured: security.length > 0 };
-                var oldItem = bySsid[ssid];
-                if (!oldItem || signal > oldItem.signal || inUse)
-                    bySsid[ssid] = item;
-                if (inUse) {
-                    networkInfoWorking.activeSsid = ssid;
-                    networkInfoWorking.wifiConnected = true;
-                    networkInfoWorking.connected = true;
-                    networkInfoWorking.activeType = "wifi";
-                    networkInfoWorking.activeConnection = ssid;
+        if (networkInfoStage === 2) {
+            var bySsid = {};
+            if (exitCode === 0) {
+                for (var n = 0; n < lines.length; ++n) {
+                    var row = splitNmcliFields(lines[n]);
+                    if (row.length < 4)
+                        continue;
+                    var inUse = String(row[0]).trim() === "*";
+                    var ssid = String(row[1] || "");
+                    var security = String(row[2] || "");
+                    var signal = parseInt(row[3], 10);
+                    if (!ssid || ssid === "--")
+                        continue;
+                    if (isNaN(signal)) signal = 0;
+                    signal = Math.max(0, Math.min(100, signal));
+                    if (security === "--") security = "";
+                    var item = { ssid: ssid, security: security, signal: signal, inUse: inUse,
+                        secured: security.length > 0, saved: false, passwordSaved: false, connectionId: "", connectionUuid: "" };
+                    var oldItem = bySsid[ssid];
+                    if (!oldItem || signal > oldItem.signal || inUse)
+                        bySsid[ssid] = item;
+                    if (inUse) {
+                        networkInfoWorking.wifiConnected = true;
+                        networkInfoWorking.connected = true;
+                        if (!networkInfoWorking.activeType || networkInfoWorking.activeType === "wifi") {
+                            networkInfoWorking.activeSsid = ssid;
+                            networkInfoWorking.activeType = "wifi";
+                            networkInfoWorking.activeConnection = ssid;
+                        }
+                    }
                 }
+            } else if (networkInfoWorking.wifiEnabled && !networkInfoWorking.error) {
+                networkInfoWorking.error = output || "Wi-Fi scan failed";
             }
-        } else if (networkInfoWorking.wifiEnabled && !networkInfoWorking.error) {
-            networkInfoWorking.error = output || "Wi-Fi scan failed";
+
+            var networks = [];
+            for (var key in bySsid) {
+                if (Object.prototype.hasOwnProperty.call(bySsid, key))
+                    networks.push(bySsid[key]);
+            }
+            networks.sort(function(a, b) {
+                if (a.inUse !== b.inUse) return a.inUse ? -1 : 1;
+                if (a.signal !== b.signal) return b.signal - a.signal;
+                return a.ssid.toLowerCase().localeCompare(b.ssid.toLowerCase());
+            });
+            networkInfoWorking.networks = networks.slice(0, 30);
+            if (!networkInfoWorking.activeSsid && networkInfoWorking.wifiConnected && networkInfoWorking.activeType === "wifi")
+                networkInfoWorking.activeSsid = networkInfoWorking.activeConnection;
+            networkInfoStage = 3;
+            networkInfoStepTimer.restart();
+            return;
         }
 
-        var networks = [];
-        for (var key in bySsid) {
-            if (Object.prototype.hasOwnProperty.call(bySsid, key))
-                networks.push(bySsid[key]);
+        // Stage 3: merge saved profile metadata. The helper strips credential values before stdout reaches QML.
+        var profiles = {};
+        if (exitCode === 0) {
+            var parsedProfiles = [];
+            try {
+                parsedProfiles = JSON.parse(output || "[]");
+            } catch (error) {
+                parsedProfiles = [];
+            }
+            if (Array.isArray(parsedProfiles)) {
+                for (var c = 0; c < parsedProfiles.length; ++c) {
+                    var profile = parsedProfiles[c];
+                    var profileUuid = String(profile.uuid || "");
+                    var profileId = String(profile.name || profileUuid);
+                    var profileSsid = String(profile.ssid || "");
+                    if (!profileSsid)
+                        continue;
+                    if (!profiles[profileSsid] || profile.passwordSaved
+                        || (!!profile.secured && !profiles[profileSsid].secured)) {
+                        profiles[profileSsid] = {
+                            connectionId: profileId,
+                            connectionUuid: profileUuid,
+                            passwordSaved: !!profile.passwordSaved,
+                            secured: !!profile.secured
+                        };
+                    }
+                }
+            }
         }
-        networks.sort(function(a, b) {
-            if (a.inUse !== b.inUse) return a.inUse ? -1 : 1;
-            if (a.signal !== b.signal) return b.signal - a.signal;
-            return a.ssid.toLowerCase().localeCompare(b.ssid.toLowerCase());
-        });
-        networkInfoWorking.networks = networks.slice(0, 30);
-        if (!networkInfoWorking.activeSsid && networkInfoWorking.wifiConnected)
-            networkInfoWorking.activeSsid = networkInfoWorking.activeConnection;
+        // Merge profile metadata into discovered networks, then append saved profiles
+        // that are currently out of range so they can still be inspected/forgotten.
+        var discovered = {};
+        for (var ix = 0; ix < networkInfoWorking.networks.length; ++ix) {
+            var network = networkInfoWorking.networks[ix];
+            var savedProfile = profiles[network.ssid];
+            network.saved = !!savedProfile;
+            network.passwordSaved = !!savedProfile && !!savedProfile.passwordSaved;
+            network.available = true;
+            network.connectionId = savedProfile ? savedProfile.connectionId : "";
+            network.connectionUuid = savedProfile ? savedProfile.connectionUuid : "";
+            discovered[network.ssid] = true;
+        }
+        for (var profileSsid in profiles) {
+            if (!Object.prototype.hasOwnProperty.call(profiles, profileSsid) || discovered[profileSsid])
+                continue;
+            var savedOnly = profiles[profileSsid];
+            networkInfoWorking.networks.push({
+                ssid: profileSsid,
+                security: savedOnly.secured ? "saved-security" : "",
+                secured: !!savedOnly.secured,
+                signal: 0,
+                inUse: false,
+                available: false,
+                saved: true,
+                passwordSaved: !!savedOnly.passwordSaved,
+                connectionId: savedOnly.connectionId || "",
+                connectionUuid: savedOnly.connectionUuid || ""
+            });
+        }
         networkState = networkInfoWorking;
+        networkScanRequested = false;
+        wifiScanError = "";
 
         if (!networkSelectedSsid && networkInfoWorking.activeSsid) {
             networkSelectedSsid = networkInfoWorking.activeSsid;
@@ -1002,11 +1309,9 @@ Item {
         return "battery status unavailable";
     }
 
-    Timer {
-        interval: 1000
-        repeat: true
-        running: true
-        onTriggered: root.clockText = Qt.formatDateTime(new Date(), "hh:mm:ss")
+    SystemClock {
+        id: barClock
+        precision: root.maxSaverActive ? SystemClock.Minutes : SystemClock.Seconds
     }
 
     // Give startup polls and PipeWire initialization time to settle before showing
@@ -1064,7 +1369,7 @@ Item {
 
     Timer {
         id: launcherFocusTimer
-        interval: 80
+        interval: 120
         repeat: false
         onTriggered: {
             if (root.appLauncherExpansionOpen)
@@ -1116,8 +1421,72 @@ Item {
 
     Process {
         id: appLaunchProcess
-        command: ["gio", "launch", ""]
+        command: ["python3", Quickshell.shellDir + "/scripts/launch-application.py", ""]
         running: false
+        stderr: StdioCollector {
+            onStreamFinished: {
+                if (this.text.trim().length > 0)
+                    root.launcherLoadError = this.text.trim();
+            }
+        }
+    }
+
+    Timer {
+        id: powerProfileConfirmTimer
+        interval: 2600
+        repeat: false
+        onTriggered: {
+            if (root.pendingPowerProfile.length) {
+                root.pendingPowerProfile = "";
+                root.batteryActionMessage = "Не удалось подтвердить смену профиля";
+            }
+        }
+    }
+
+    Process {
+        id: powerProfileSetProcess
+        running: false
+        stderr: StdioCollector {
+            onStreamFinished: {
+                if (this.text.trim().length > 0)
+                    root.batteryActionMessage = this.text.trim();
+            }
+        }
+        onExited: {
+            if (exitCode === 0) {
+                if (root.pendingPowerProfile === root.powerProfileInfo.profile)
+                    root.pendingPowerProfile = "";
+                else if (root.pendingPowerProfile.length)
+                    powerProfileConfirmTimer.restart();
+            } else {
+                root.pendingPowerProfile = "";
+                powerProfileConfirmTimer.stop();
+                if (root.batteryActionMessage.length === 0)
+                    root.batteryActionMessage = "Не удалось изменить профиль";
+            }
+        }
+    }
+
+    Process {
+        id: conservationModeProcess
+        command: ["bash", Quickshell.shellDir + "/scripts/set-conservation-mode.sh", "1"]
+        running: false
+        stdout: StdioCollector {
+            onStreamFinished: {
+                if (this.text.trim().length > 0)
+                    root.batteryActionMessage = this.text.trim() === "1" ? "Ограничение включено" : "Ограничение выключено";
+            }
+        }
+        stderr: StdioCollector {
+            onStreamFinished: {
+                if (this.text.trim().length > 0)
+                    root.batteryActionMessage = this.text.trim();
+            }
+        }
+        onExited: {
+            if (exitCode !== 0 && root.batteryActionMessage.length === 0)
+                root.batteryActionMessage = "Не удалось изменить ограничение";
+        }
     }
 
     Process {
@@ -1136,6 +1505,7 @@ Item {
             var shouldOpen = !root.volumeExpansionOpen;
             root.networkExpansionOpen = false;
             root.bluetoothExpansionOpen = false;
+            root.batterySettingsOpen = false;
             root.batteryExpansionOpen = false;
             root.calendarExpansionOpen = false;
             root.calculatorExpansionOpen = false;
@@ -1178,7 +1548,7 @@ Item {
         interval: 120
         repeat: false
         onTriggered: {
-            if (!batteryMouse.containsMouse && !batteryBubbleMouse.containsMouse)
+            if (!root.batterySettingsOpen && !batteryMouse.containsMouse && !batteryBubbleMouse.containsMouse)
                 root.batteryExpansionOpen = false;
         }
     }
@@ -1204,20 +1574,23 @@ Item {
     }
 
     // Status polls. Avoid polling volume: PipeWire updates it reactively.
-    Poll { id: idlePoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "idle"]; interval: 1000 }
-    Poll { id: cpuPoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "cpu"]; interval: 2000 }
-    Poll { id: memoryPoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "memory"]; interval: 2000 }
-    Poll { id: windowPoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "window"]; interval: 1000 }
-    Poll { id: occupiedPoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "occupied"]; interval: 500 }
-    Poll { id: batteryPoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "battery"]; interval: 1000 }
-    Poll { id: volumePoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "volume"]; interval: 1000 }
+    Poll { id: idlePoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "idle"]; interval: root.maxSaverActive ? 3000 : 1000 }
+    Poll { id: cpuPoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "cpu"]; interval: root.maxSaverActive ? 5000 : 2000 }
+    Poll { id: memoryPoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "memory"]; interval: root.maxSaverActive ? 5000 : 2000 }
+    Poll { id: windowPoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "window"]; interval: root.maxSaverActive ? 2000 : 1000 }
+    Poll { id: occupiedPoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "occupied"]; interval: root.maxSaverActive ? 1500 : 500 }
+    Poll { id: batteryPoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "battery"]; interval: root.maxSaverActive ? 5000 : 1000 }
+    Poll { id: powerProfilesPoll; command: ["python3", Quickshell.shellDir + "/scripts/power-profile-status.py"]; interval: 900 }
+    Poll { id: audioStreamsPoll; command: ["python3", Quickshell.shellDir + "/scripts/audio-stream-list.py"]; interval: root.maxSaverActive && !root.volumeExpansionOpen ? 3000 : 900 }
+    Poll { id: conservationPoll; command: ["bash", Quickshell.shellDir + "/scripts/read-conservation-mode.sh"]; interval: 1500 }
+    Poll { id: volumePoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "volume"]; interval: root.maxSaverActive && root.audioSink && root.audioSink.audio ? 12000 : 1000 }
     Poll {
         id: capsLockPoll
         command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "capslock"]
-        interval: 120
+        interval: root.maxSaverActive ? 300 : 120
         onValueChanged: root.updateCapsLockState(capsLockPoll.value)
     }
-    Poll { id: backlightPoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "backlight"]; interval: 100 }
+    Poll { id: backlightPoll; command: ["/bin/bash", Quickshell.shellDir + "/scripts/status.sh", "backlight"]; interval: root.maxSaverActive && !root.brightnessExpansionOpen ? 300 : 100 }
     // Listen for Hyprland's activelayout event instead of polling every 500 ms.
     // The helper falls back to a quick poll if the event socket is unavailable.
     Process {
@@ -1247,7 +1620,7 @@ Item {
         interval: 130
         repeat: false
         onTriggered: {
-            if (!volumeMouse.containsMouse && !musicPreviewHoverHandler.hovered)
+            if (!root.volumeExpansionOpen && !volumeMouse.containsMouse && !musicPreviewHoverHandler.hovered)
                 root.musicPreviewOpen = false;
         }
     }
@@ -1267,9 +1640,60 @@ Item {
         interval: 12000
         repeat: false
         onTriggered: {
-            if (root.bluetoothDiscovering)
-                root.runBluetoothAction(["scan", "off"]);
+            if (root.bluetoothDiscovering || bluetoothScanCommandProcess.running)
+                root.requestBluetoothScan(false);
         }
+    }
+
+    Process {
+        id: wifiScanProcess
+        command: ["nmcli", "device", "wifi", "rescan"]
+        running: false
+        stdout: StdioCollector { onStreamFinished: root.wifiScanOutput = this.text.trim() }
+        stderr: StdioCollector { onStreamFinished: root.wifiScanError = this.text.trim() }
+        onExited: {
+            if (exitCode === 0) {
+                wifiScanRefreshTimer.restart();
+            } else {
+                root.networkScanRequested = false;
+                var scanState = Object.assign({}, root.networkState);
+                scanState.error = root.wifiScanError || root.wifiScanOutput || "Wi-Fi scan failed";
+                root.networkState = scanState;
+            }
+        }
+    }
+
+    Timer {
+        id: wifiScanRefreshTimer
+        interval: 1400
+        repeat: false
+        onTriggered: root.refreshNetworkList(false)
+    }
+
+    Process {
+        id: bluetoothScanCommandProcess
+        command: ["bluetoothctl", "--timeout", "15", "scan", "on"]
+        running: false
+        stdout: StdioCollector { onStreamFinished: root.bluetoothScanCommandOutput = this.text.trim() }
+        stderr: StdioCollector { onStreamFinished: root.bluetoothScanCommandError = this.text.trim() }
+        onExited: {
+            if (exitCode !== 0 && root.bluetoothScanCommandError.length > 0 && root.bluetoothDiscovering)
+                root.bluetoothMessage = root.bluetoothScanCommandError;
+            bluetoothRefreshTimer.restart();
+        }
+    }
+
+    Process {
+        id: bluetoothStopScanProcess
+        command: ["bluetoothctl", "--timeout", "3", "scan", "off"]
+        running: false
+        stderr: StdioCollector {
+            onStreamFinished: {
+                if (this.text.trim().length > 0 && !root.bluetoothScanCommandProcess.running)
+                    root.bluetoothScanCommandError = this.text.trim();
+            }
+        }
+        onExited: bluetoothRefreshTimer.restart()
     }
 
     // Poll bluetoothctl directly so the module does not depend on a separate helper script.
@@ -1294,7 +1718,7 @@ Item {
 
     Timer {
         id: bluetoothStatusTimer
-        interval: 4500
+        interval: root.maxSaverActive && !root.bluetoothExpansionOpen ? 15000 : 1800
         repeat: true
         running: true
         onTriggered: {
@@ -1320,11 +1744,14 @@ Item {
 
     Timer {
         id: networkRefreshTimer
-        interval: 5000
+        interval: root.maxSaverActive && !root.networkExpansionOpen ? 20000 : 5000
         repeat: true
         running: true
         triggeredOnStart: true
-        onTriggered: root.refreshNetworkList(false)
+        onTriggered: {
+            if (!wifiScanProcess.running && !root.networkScanRequested)
+                root.refreshNetworkList(false);
+        }
     }
 
     Timer {
@@ -1351,6 +1778,27 @@ Item {
             onStreamFinished: root.networkInfoOutput = this.text.trim();
         }
         onExited: root.consumeNetworkInfoStep(exitCode, root.networkInfoOutput)
+    }
+
+    Process {
+        id: forgetNetworkProcess
+        command: ["/bin/true"]
+        running: false
+        stdout: StdioCollector { onStreamFinished: root.forgetNetworkOutput = this.text.trim() }
+        stderr: StdioCollector { onStreamFinished: root.forgetNetworkError = this.text.trim() }
+        onExited: {
+            if (exitCode !== 0) {
+                var copy = Object.assign({}, root.networkState);
+                copy.error = root.forgetNetworkError || "Could not remove saved Wi-Fi network";
+                root.networkState = copy;
+            } else {
+                root.networkSelectedSsid = "";
+                root.networkSelectedSecurity = "";
+                root.networkPassword = "";
+                root.forgetNetworkError = "";
+            }
+            networkAfterActionTimer.restart();
+        }
     }
 
     Process {
@@ -1410,6 +1858,16 @@ Item {
         radius: 5
         clip: false
 
+        MouseArea {
+            anchors.fill: parent
+            z: 0
+            acceptedButtons: Qt.LeftButton
+            onClicked: {
+                if (root.anyMenuOpen)
+                    root.closeAllPopups();
+            }
+        }
+
         // Battery details are attached directly to the lower edge of the bar.
         // The Canvas scales around the join line, so it unfolds downwards, like
         // the working v8 animation, rather than being revealed through a clip.
@@ -1417,20 +1875,23 @@ Item {
             id: batteryExpansion
             property real revealProgress: root.batteryExpansionOpen ? 1.0 : 0.0
             property real batteryCenterX: rightModules.x + batteryModule.x + batteryModule.width / 2
-            x: batteryCenterX - width / 2
+            x: root.batterySettingsOpen ? Math.max(0, Math.min(batteryCenterX - width / 2, root.width - width))
+                : batteryCenterX - width / 2
             y: panel.height - 10
             // Extra width holds the two hidden-bracket shoulders; the main
             // rectangular body and text remain centered on the battery module.
             readonly property int shoulderSize: 5
-            width: batteryBubbleText.implicitWidth + 28 + 2 * shoulderSize
-            height: 44
+            width: root.batterySettingsOpen
+                ? Math.min(root.width, root.powerProfileOptions.indexOf("max-saver") >= 0 ? 419 : 320)
+                : batteryBubbleText.implicitWidth + 28 + 2 * shoulderSize
+            height: root.batterySettingsOpen ? 206 : 44
             visible: revealProgress > 0.001 || root.batteryExpansionOpen
             z: 100
 
             Behavior on revealProgress {
                 NumberAnimation {
                     // Restore the known-working Scale animation timing from v8.
-                    duration: 210
+                    duration: 105
                     easing.type: Easing.BezierSpline
                     easing.bezierCurve: [0.33, 0, 0.25, 1, 1, 1]
                 }
@@ -1524,8 +1985,10 @@ Item {
             Text {
                 id: batteryBubbleText
                 anchors.horizontalCenter: parent.horizontalCenter
-                y: 10 + (parent.height - 10 - height) / 2
-                text: root.batteryBubbleText
+                y: root.batterySettingsOpen ? 15 : 10 + (parent.height - 10 - height) / 2
+                text: root.batterySettingsOpen
+                    ? ("Battery " + root.batteryPercent + "% · " + root.batteryBubbleText)
+                    : root.batteryBubbleText
                 color: root.textColor
                 font.family: "JetBrainsMono Nerd Font"
                 font.pixelSize: 13
@@ -1533,8 +1996,148 @@ Item {
                 visible: parent.revealProgress > 0.48
             }
 
+            Column {
+                id: batterySettingsContent
+                z: 2
+                x: 14
+                y: 43
+                width: parent.width - 28
+                spacing: 6
+                visible: root.batterySettingsOpen && batteryExpansion.revealProgress > 0.42
+                opacity: Math.max(0, Math.min(1, (batteryExpansion.revealProgress - 0.32) / 0.45))
+
+                Item {
+                    width: parent.width
+                    height: 17
+                    Text {
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Power profile"
+                        color: root.textColor
+                        font.family: "JetBrainsMono Nerd Font"
+                        font.pixelSize: 12
+                    }
+                    Text {
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.powerProfileLabel(root.effectivePowerProfile)
+                        color: root.accent
+                        font.family: "JetBrainsMono Nerd Font"
+                        font.pixelSize: 12
+                        elide: Text.ElideRight
+                    }
+                }
+
+                Row {
+                    width: parent.width
+                    height: 31
+                    spacing: 5
+                    Text {
+                        visible: !root.powerProfileOptions.length
+                        width: batterySettingsContent.width
+                        height: 31
+                        text: "power-profiles-daemon unavailable"
+                        color: root.emptyColor
+                        font.family: "JetBrainsMono Nerd Font"
+                        font.pixelSize: 11
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    Repeater {
+                        model: root.powerProfileOptions
+                        delegate: Item {
+                            required property string modelData
+                            width: (batterySettingsContent.width - (root.powerProfileOptions.length - 1) * 5) / root.powerProfileOptions.length
+                            height: 31
+                            HoverHandler { id: profileButtonHover }
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: 4
+                                color: profileButtonHover.hovered || root.effectivePowerProfile === modelData
+                                    ? root.accent : root.groupBg
+                            }
+                            Text {
+                                anchors.fill: parent
+                                anchors.margins: 2
+                                text: modelData === "power-saver" ? "Saver" : root.powerProfileLabel(modelData)
+                                color: root.textColor
+                                font.family: "JetBrainsMono Nerd Font"
+                                font.pixelSize: 11
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                                elide: Text.ElideRight
+                            }
+                            MouseArea {
+                                id: profileButtonMouse
+                                anchors.fill: parent
+                                hoverEnabled: false
+                                acceptedButtons: Qt.LeftButton
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.setPowerProfile(modelData)
+                            }
+                        }
+                    }
+                }
+
+                Item {
+                    width: parent.width
+                    height: 18
+                    Text {
+                        text: "Charge limit"
+                        color: root.textColor
+                        font.family: "JetBrainsMono Nerd Font"
+                        font.pixelSize: 12
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    Text {
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.conservationMode === "1" ? "Enabled"
+                            : (root.conservationMode === "0" ? "Disabled" : "Unavailable")
+                        color: root.conservationMode === "1" ? root.accent : root.textColor
+                        font.family: "JetBrainsMono Nerd Font"
+                        font.pixelSize: 12
+                    }
+                }
+
+                Rectangle {
+                    width: parent.width
+                    height: 30
+                    radius: 4
+                    HoverHandler { id: conservationToggleHover }
+                    color: conservationToggleHover.hovered ? root.accent : root.groupBg
+                    Text {
+                        anchors.centerIn: parent
+                        text: root.conservationMode === "1" ? "Disable charging limit"
+                            : (root.conservationMode === "0" ? "Enable charging limit" : "Charging limit unavailable")
+                        color: root.textColor
+                        font.family: "JetBrainsMono Nerd Font"
+                        font.pixelSize: 12
+                    }
+                    MouseArea {
+                        id: conservationToggleMouse
+                        anchors.fill: parent
+                        hoverEnabled: false
+                        cursorShape: root.conservationMode === "0" || root.conservationMode === "1"
+                            ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        enabled: root.conservationMode === "0" || root.conservationMode === "1"
+                        onClicked: root.toggleConservationMode()
+                    }
+                }
+                Text {
+                    width: parent.width
+                    height: 14
+                    text: root.batteryActionMessage
+                    color: root.batteryActionMessage.length ? root.accent : root.emptyColor
+                    font.family: "JetBrainsMono Nerd Font"
+                    font.pixelSize: 10
+                    elide: Text.ElideRight
+                }
+            }
+
             MouseArea {
                 id: batteryBubbleMouse
+                z: 0
                 x: 0
                 y: 10
                 width: parent.width
@@ -1573,7 +2176,7 @@ Item {
 
             Behavior on revealProgress {
                 NumberAnimation {
-                    duration: root.targetScreen && root.targetScreen.name === "eDP-1" ? 160 : 210
+                    duration: root.targetScreen && root.targetScreen.name === "eDP-1" ? 80 : 105
                     easing.type: Easing.BezierSpline
                     easing.bezierCurve: [0.33, 0, 0.25, 1, 1, 1]
                 }
@@ -1709,144 +2312,31 @@ Item {
             }
         }
 
-        // Hover-only media preview. It shares the volume module anchor and the same attached extension profile.
-        Item {
-            id: musicPreviewExpansion
-            property real revealProgress: root.musicPreviewOpen && root.mediaAvailable && !root.volumeExpansionOpen ? 1.0 : 0.0
-            property real volumeCenterX: rightModules.x + volumeModule.x + volumeModule.width / 2
-            readonly property int shoulderSize: 5
-            width: 330
-            height: 112
-            x: Math.max(4, Math.min(panel.width - width - 4, volumeCenterX - width / 2))
-            y: panel.height - 10
-            visible: revealProgress > 0.001 || (root.musicPreviewOpen && root.mediaAvailable && !root.volumeExpansionOpen)
-            z: 147
-
-            Behavior on revealProgress {
-                NumberAnimation {
-                    duration: root.targetScreen && root.targetScreen.name === "eDP-1" ? 160 : 210
-                    easing.type: Easing.BezierSpline
-                    easing.bezierCurve: [0.33, 0, 0.25, 1, 1, 1]
-                }
-            }
-
-            Canvas {
-                id: musicPreviewBubbleShape
-                anchors.fill: parent
-                transform: Scale {
-                    origin.x: musicPreviewBubbleShape.width / 2
-                    origin.y: 9
-                    yScale: musicPreviewExpansion.revealProgress
-                }
-                onWidthChanged: requestPaint()
-                onHeightChanged: requestPaint()
-                onPaint: {
-                    var ctx = getContext("2d");
-                    ctx.clearRect(0, 0, width, height);
-                    if (width < 2 || height < 18) return;
-                    var w = width, h = height, joinY = 9, radius = 8;
-                    var shoulderSize = musicPreviewExpansion.shoulderSize;
-                    var inset = 0.5, left = shoulderSize + inset, right = w - shoulderSize - inset;
-                    ctx.beginPath();
-                    ctx.moveTo(left - shoulderSize, joinY);
-                    ctx.lineTo(right + shoulderSize, joinY);
-                    ctx.bezierCurveTo(right + shoulderSize * 0.3, joinY, right, joinY + shoulderSize * 0.3, right, joinY + shoulderSize);
-                    ctx.lineTo(right, h - radius);
-                    ctx.quadraticCurveTo(right, h, right - radius, h);
-                    ctx.lineTo(left + radius, h);
-                    ctx.quadraticCurveTo(left, h, left, h - radius);
-                    ctx.lineTo(left, joinY + shoulderSize);
-                    ctx.bezierCurveTo(left, joinY + shoulderSize * 0.3, left - shoulderSize * 0.3, joinY, left - shoulderSize, joinY);
-                    ctx.closePath(); ctx.fillStyle = root.barBg.toString(); ctx.fill();
-                    ctx.beginPath();
-                    ctx.moveTo(left - shoulderSize, joinY + 0.5);
-                    ctx.bezierCurveTo(left - shoulderSize * 0.3, joinY + 0.5, left + 0.5, joinY + shoulderSize * 0.3, left + 0.5, joinY + shoulderSize);
-                    ctx.lineTo(left + 0.5, h - radius);
-                    ctx.quadraticCurveTo(left + 0.5, h - 0.5, left + radius, h - 0.5);
-                    ctx.lineTo(right - radius, h - 0.5);
-                    ctx.quadraticCurveTo(right - 0.5, h - 0.5, right - 0.5, h - radius);
-                    ctx.lineTo(right - 0.5, joinY + shoulderSize);
-                    ctx.bezierCurveTo(right - 0.5, joinY + shoulderSize * 0.3, right + shoulderSize * 0.3, joinY + 0.5, right + shoulderSize, joinY + 0.5);
-                    ctx.strokeStyle = root.groupBg.toString(); ctx.lineWidth = 1; ctx.lineCap = "butt"; ctx.lineJoin = "round"; ctx.stroke();
-                }
-            }
-
-            Rectangle {
-                x: 12; y: 14; width: parent.width - 24; height: parent.height - 28
-                radius: 4; color: root.barBg
-                opacity: Math.max(0, Math.min(1, (musicPreviewExpansion.revealProgress - 0.28) / 0.55))
-                visible: musicPreviewExpansion.revealProgress > 0.28
-                Rectangle {
-                    x: 0; y: 0; width: parent.width; height: parent.height; radius: 4; color: root.groupBg
-                }
-                Text {
-                    x: 8; y: 8; width: parent.width - 116; height: 24
-                    text: root.mediaTitle; color: root.textColor
-                    font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 13
-                    elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
-                }
-                Text {
-                    x: 8; y: 33; width: parent.width - 116; height: 20
-                    text: root.mediaArtist.length ? root.mediaArtist : root.mediaPlayerName
-                    color: root.emptyColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 11
-                    elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
-                }
-                Row {
-                    x: parent.width - 108; y: 17; spacing: 4
-                    Repeater {
-                        model: ["", root.mediaPlaying ? "" : "", ""]
-                        delegate: Item {
-                            width: 30; height: 34
-                            property bool isMusicButtonHovered: previewMusicControlMouse.containsMouse
-                            Rectangle { anchors.fill: parent; radius: 4; color: isMusicButtonHovered ? root.accent : root.barBg }
-                            Text {
-                                anchors.fill: parent; text: modelData; color: root.textColor
-                                font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 13
-                                horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
-                            }
-                            MouseArea {
-                                id: previewMusicControlMouse
-                                anchors.fill: parent; hoverEnabled: true
-                                enabled: root.activeMediaPlayer && (index === 0 ? root.activeMediaPlayer.canGoPrevious
-                                    : (index === 1 ? root.activeMediaPlayer.canTogglePlaying : root.activeMediaPlayer.canGoNext))
-                                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                                onClicked: {
-                                    if (index === 0) root.previousMusicTrack();
-                                    else if (index === 1) root.toggleMusicPlayback();
-                                    else root.nextMusicTrack();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            HoverHandler {
-                id: musicPreviewHoverHandler
-                onHoveredChanged: {
-                    if (hovered)
-                        musicPreviewCloseTimer.stop();
-                    else if (root.musicPreviewOpen)
-                        musicPreviewCloseTimer.restart();
-                }
-            }
-        }
-
+        // Unified music preview and mixer. The same popup expands in-place on click.
         // Click-open mixer: default output, microphone input, and live application playback streams.
         Item {
             id: volumeExpansion
-            property real revealProgress: root.volumeExpansionOpen ? 1.0 : 0.0
+            property real revealProgress: (root.volumeExpansionOpen || (root.musicPreviewOpen && root.mediaAvailable)) ? 1.0 : 0.0
             property real volumeCenterX: rightModules.x + volumeModule.x + volumeModule.width / 2
             readonly property int shoulderSize: 5
-            width: 360
-            height: 480
+            width: root.volumeExpansionOpen ? 360 : 330
+            height: root.volumeExpansionOpen ? 480 : 112
             x: Math.max(4, Math.min(panel.width - width - 4, volumeCenterX - width / 2))
             y: panel.height - 10
-            visible: revealProgress > 0.001 || root.volumeExpansionOpen
-            z: root.volumeExpansionOpen ? 146 : 106
+            visible: revealProgress > 0.001 || root.volumeExpansionOpen || (root.musicPreviewOpen && root.mediaAvailable)
+            clip: !root.volumeExpansionOpen
+            z: 147
+
+            Behavior on width {
+                NumberAnimation { duration: root.targetScreen && root.targetScreen.name === "eDP-1" ? 80 : 105; easing.type: Easing.OutCubic }
+            }
+            Behavior on height {
+                NumberAnimation { duration: root.targetScreen && root.targetScreen.name === "eDP-1" ? 80 : 105; easing.type: Easing.OutCubic }
+            }
 
             Behavior on revealProgress {
                 NumberAnimation {
-                    duration: root.targetScreen && root.targetScreen.name === "eDP-1" ? 160 : 210
+                    duration: root.targetScreen && root.targetScreen.name === "eDP-1" ? 80 : 105
                     easing.type: Easing.BezierSpline
                     easing.bezierCurve: [0.33, 0, 0.25, 1, 1, 1]
                 }
@@ -1917,15 +2407,15 @@ Item {
                         x: 0; y: 0; width: parent.width; height: 70; radius: 4; color: root.groupBg
                     }
                     Text {
-                        x: 8; y: 5; width: parent.width - 120; height: 20
+                        x: 8; y: 4; width: parent.width - 120; height: 22
                         text: root.mediaAvailable ? root.mediaTitle : "No active player"
-                        color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 12
+                        color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                         elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
                     }
                     Text {
-                        x: 8; y: 27; width: parent.width - 120; height: 18
+                        x: 8; y: 28; width: parent.width - 120; height: 22
                         text: root.mediaAvailable ? (root.mediaArtist.length ? root.mediaArtist : root.mediaPlayerName) : "Play music to see controls"
-                        color: root.emptyColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 10
+                        color: root.emptyColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 14
                         elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
                     }
                     Row {
@@ -1941,7 +2431,7 @@ Item {
                                 }
                                 Text {
                                     anchors.fill: parent; text: modelData; color: root.textColor
-                                    font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 13
+                                    font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                                     horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
                                 }
                                 MouseArea {
@@ -1960,16 +2450,18 @@ Item {
                         }
                     }
 
-                    Rectangle { x: 0; y: 78; width: parent.width; height: 58; radius: 4; color: root.groupBg }
+                    Rectangle { x: 0; y: 78; width: parent.width; height: 58; radius: 4; color: root.groupBg; visible: root.volumeExpansionOpen }
                     Text {
-                        x: 8; y: 82; width: parent.width - 16; height: 18
+                        x: 8; y: 80; width: parent.width - 16; height: 22
+                        visible: root.volumeExpansionOpen
                         text: "System Volume"; color: root.textColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 12
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                         verticalAlignment: Text.AlignVCenter
                     }
                     Slider {
                         id: masterVolumeSlider
                         x: 6; y: 103; width: parent.width - 58; height: 28
+                        visible: root.volumeExpansionOpen
                         from: 0; to: 150; stepSize: 1
                         onMoved: {
                             if (root.audioSink && root.audioSink.audio)
@@ -1996,25 +2488,26 @@ Item {
                     }
                     Text {
                         x: parent.width - 48; y: 103; width: 42; height: 28
+                        visible: root.volumeExpansionOpen
                         text: root.volumePercent + "%"; color: root.textColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 11
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                         horizontalAlignment: Text.AlignRight; verticalAlignment: Text.AlignVCenter
                     }
 
                     Item {
                         id: microphoneVolumeRow
                         x: 0; y: 142; width: parent.width; height: root.audioSource && root.audioSource.audio ? 48 : 0
-                        visible: root.audioSource && root.audioSource.audio
+                        visible: root.volumeExpansionOpen && root.audioSource && root.audioSource.audio
                         Rectangle { anchors.fill: parent; radius: 4; color: root.groupBg }
                         Text {
                             x: 8; y: 1; width: parent.width - 16; height: 16
                             text: "Microphone"; color: root.textColor
-                            font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 11
+                            font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                             elide: Text.ElideRight
                         }
                         Slider {
                             id: microphoneVolumeSlider
-                            x: 5; y: 17; width: parent.width - 52; height: 28
+                            x: 5; y: 19; width: parent.width - 52; height: 28
                             from: 0; to: 150; stepSize: 1
                             onMoved: {
                                 if (root.audioSource && root.audioSource.audio)
@@ -2040,9 +2533,9 @@ Item {
                             when: !microphoneVolumeSlider.pressed && root.audioSource && root.audioSource.audio
                         }
                         Text {
-                            x: parent.width - 43; y: 17; width: 37; height: 28
+                            x: parent.width - 43; y: 19; width: 37; height: 28
                             text: root.audioSource && root.audioSource.audio ? Math.round(root.audioSource.audio.volume * 100) + "%" : ""
-                            color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 11
+                            color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                             horizontalAlignment: Text.AlignRight; verticalAlignment: Text.AlignVCenter
                         }
                     }
@@ -2050,13 +2543,15 @@ Item {
                     Text {
                         x: 0; y: microphoneVolumeRow.visible ? 194 : 142
                         width: parent.width; height: 18
+                        visible: root.volumeExpansionOpen
                         text: "Application Streams"; color: root.textColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 12
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 16
                         verticalAlignment: Text.AlignVCenter
                     }
 
                     Flickable {
                         id: audioStreamsFlickable
+                        visible: root.volumeExpansionOpen
                         x: 0
                         y: microphoneVolumeRow.visible ? 214 : 162
                         width: parent.width
@@ -2070,7 +2565,7 @@ Item {
                             visible: root.playbackStreamCount === 0
                             text: "No active applications"
                             color: root.emptyColor
-                            font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 11
+                            font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                             verticalAlignment: Text.AlignVCenter
                         }
 
@@ -2082,47 +2577,36 @@ Item {
 
                             Repeater {
                                 id: audioStreamsRepeater
-                                model: Pipewire.nodes
+                                model: root.audioStreams
                                 delegate: Item {
                                     id: audioStreamRow
-                                    property var node: modelData
-                                    property bool isPlaybackStream: node && node.isStream && !node.isSink && node.audio !== null
+                                    required property var modelData
+                                    property var streamInfo: modelData
+                                    property real displayVolume: Number(streamInfo.volume || 0)
                                     property int pendingStreamVolumePercent: -1
                                     width: audioStreamColumn.width
-                                    height: isPlaybackStream ? 48 : 0
-                                    visible: isPlaybackStream
+                                    height: 50
+                                    visible: true
 
-                                    // Keep the stream bound so its live volume is reflected in the UI.
-                                    PwObjectTracker {
-                                        objects: audioStreamRow.isPlaybackStream ? [audioStreamRow.node] : []
+                                    onStreamInfoChanged: {
+                                        if (pendingStreamVolumePercent < 0)
+                                            displayVolume = Number(streamInfo.volume || 0);
                                     }
 
-                                    // Some PipeWire application streams expose a volume property that
-                                    // appears writable in QML but does not actually change the stream
-                                    // on all WirePlumber setups. Use wpctl with this exact node ID.
                                     function requestStreamVolume(percent) {
-                                        pendingStreamVolumePercent = Math.max(0, Math.min(150, Math.round(percent)));
-                                        // Try Quickshell's native PipeWire control and also update the
-                                        // PulseAudio sink-input through the helper (many apps use pipewire-pulse).
-                                        if (node && node.audio)
-                                            node.audio.volume = pendingStreamVolumePercent / 100;
+                                        displayVolume = Math.max(0, Math.min(150, Math.round(percent)));
+                                        pendingStreamVolumePercent = displayVolume;
                                         streamVolumeDebounce.restart();
                                     }
 
-                                    function dispatchPendingStreamVolume() {
-                                        if (!node || pendingStreamVolumePercent < 0 || streamVolumeProcess.running)
+                                    function dispatchStreamVolume() {
+                                        if (pendingStreamVolumePercent < 0 || streamVolumeProcess.running)
                                             return;
-                                        var requestedPercent = pendingStreamVolumePercent;
+                                        var valueToSet = pendingStreamVolumePercent;
                                         pendingStreamVolumePercent = -1;
-                                        var props = node.properties || {};
                                         streamVolumeProcess.command = [
-                                            "python3", Quickshell.shellDir + "/scripts/audio-stream-volume.py",
-                                            String(node.id), String(requestedPercent),
-                                            String(props["application.process.id"] || ""),
-                                            String(props["application.name"] || ""),
-                                            String(props["media.name"] || ""),
-                                            String(node.name || ""),
-                                            String(props["pulse.id"] || "")
+                                            "python3", Quickshell.shellDir + "/scripts/set-sink-input-volume.py",
+                                            String(streamInfo.index), String(valueToSet)
                                         ];
                                         streamVolumeProcess.running = true;
                                     }
@@ -2131,12 +2615,12 @@ Item {
                                         id: streamVolumeDebounce
                                         interval: 35
                                         repeat: false
-                                        onTriggered: audioStreamRow.dispatchPendingStreamVolume()
+                                        onTriggered: audioStreamRow.dispatchStreamVolume()
                                     }
 
                                     Process {
                                         id: streamVolumeProcess
-                                        command: ["python3", Quickshell.shellDir + "/scripts/audio-stream-volume.py", "0", "100"]
+                                        command: ["python3", Quickshell.shellDir + "/scripts/set-sink-input-volume.py", "0", "100"]
                                         running: false
                                         onExited: {
                                             if (audioStreamRow.pendingStreamVolumePercent >= 0)
@@ -2146,15 +2630,15 @@ Item {
 
                                     Rectangle { anchors.fill: parent; radius: 4; color: root.groupBg }
                                     Text {
-                                        x: 8; y: 1; width: parent.width - 16; height: 16
-                                        text: root.audioStreamName(audioStreamRow.node)
+                                        x: 8; y: 1; width: parent.width - 16; height: 18
+                                        text: String(audioStreamRow.streamInfo.name || "Application")
                                         color: root.textColor
-                                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 11
+                                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                                         elide: Text.ElideRight
                                     }
                                     Slider {
                                         id: streamVolumeSlider
-                                        x: 5; y: 17; width: parent.width - 52; height: 28
+                                        x: 5; y: 19; width: parent.width - 52; height: 28
                                         from: 0; to: 150; stepSize: 1
                                         onMoved: audioStreamRow.requestStreamVolume(value)
                                         background: Rectangle {
@@ -2173,13 +2657,12 @@ Item {
                                     Binding {
                                         target: streamVolumeSlider
                                         property: "value"
-                                        value: audioStreamRow.node && audioStreamRow.node.audio ? Math.round(audioStreamRow.node.audio.volume * 100) : 0
-                                        when: !streamVolumeSlider.pressed && audioStreamRow.node && audioStreamRow.node.audio
+                                        value: audioStreamRow.displayVolume
                                     }
                                     Text {
-                                        x: parent.width - 43; y: 17; width: 37; height: 28
-                                        text: audioStreamRow.node && audioStreamRow.node.audio ? Math.round(audioStreamRow.node.audio.volume * 100) + "%" : ""
-                                        color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 11
+                                        x: parent.width - 43; y: 19; width: 37; height: 28
+                                        text: Math.round(audioStreamRow.displayVolume) + "%"
+                                        color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                                         horizontalAlignment: Text.AlignRight; verticalAlignment: Text.AlignVCenter
                                     }
                                 }
@@ -2190,6 +2673,7 @@ Item {
                     Item {
                         id: openPwvucontrolButton
                         x: 0; y: parent.height - 38; width: parent.width; height: 34
+                        visible: root.volumeExpansionOpen
                         Rectangle {
                             anchors.fill: parent; radius: 4
                             color: pwvucontrolMouse.containsMouse ? root.accent : root.groupBg
@@ -2198,7 +2682,7 @@ Item {
                             anchors.centerIn: parent
                             text: "Open pwvucontrol"
                             color: root.textColor
-                            font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 12
+                            font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 16
                         }
                         MouseArea {
                             id: pwvucontrolMouse
@@ -2214,6 +2698,15 @@ Item {
                             }
                         }
                     }
+                }
+            }
+            HoverHandler {
+                id: musicPreviewHoverHandler
+                onHoveredChanged: {
+                    if (hovered)
+                        musicPreviewCloseTimer.stop();
+                    else if (root.musicPreviewOpen && !root.volumeExpansionOpen)
+                        musicPreviewCloseTimer.restart();
                 }
             }
         }
@@ -2234,7 +2727,7 @@ Item {
 
             Behavior on revealProgress {
                 NumberAnimation {
-                    duration: 210
+                    duration: 105
                     easing.type: Easing.BezierSpline
                     easing.bezierCurve: [0.33, 0, 0.25, 1, 1, 1]
                 }
@@ -2304,6 +2797,7 @@ Item {
                         }
                         TextInput {
                             id: launcherSearchInput
+                            activeFocusOnTab: true
                             anchors.left: parent.left
                             anchors.leftMargin: 34
                             anchors.right: parent.right
@@ -2322,6 +2816,7 @@ Item {
                                 if (root.launcherQuery !== text)
                                     root.launcherQuery = text;
                             }
+                            Keys.priority: Keys.BeforeItem
                             Keys.onPressed: function(event) {
                                 if (event.key === Qt.Key_Down) {
                                     root.moveLauncherSelection(1);
@@ -2329,12 +2824,11 @@ Item {
                                 } else if (event.key === Qt.Key_Up) {
                                     root.moveLauncherSelection(-1);
                                     event.accepted = true;
-                                } else if (event.key === Qt.Key_Escape) {
-                                    root.appLauncherExpansionOpen = false;
-                                    root.keyboardInputRequested = false;
-                                    event.accepted = true;
                                 } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                                     root.launchSelectedApplication(null);
+                                    event.accepted = true;
+                                } else if (event.key === Qt.Key_Escape) {
+                                    root.closeAllPopups();
                                     event.accepted = true;
                                 }
                             }
@@ -2435,15 +2929,13 @@ Item {
                                         hoverEnabled: true
                                         acceptedButtons: Qt.LeftButton
                                         cursorShape: Qt.PointingHandCursor
-                                        onEntered: {
-                                            if (!root.launcherWheelSelectionLock)
-                                                root.launcherSelectedIndex = launcherAppRow.appIndex;
+                                        onClicked: {
+                                            root.launcherSelectedIndex = launcherAppRow.appIndex;
                                         }
-                                        onPositionChanged: function(mouse) {
-                                            if (!root.launcherWheelSelectionLock)
-                                                root.launcherSelectedIndex = launcherAppRow.appIndex;
+                                        onDoubleClicked: {
+                                            root.launcherSelectedIndex = launcherAppRow.appIndex;
+                                            root.launchSelectedApplication(launcherAppRow.modelData);
                                         }
-                                        onClicked: root.launchSelectedApplication(launcherAppRow.modelData)
                                         onWheel: function(wheel) {
                                             root.launcherWheelSelectionLock = true;
                                             launcherWheelUnlockTimer.restart();
@@ -2475,7 +2967,7 @@ Item {
 
             Behavior on revealProgress {
                 NumberAnimation {
-                    duration: 210
+                    duration: 105
                     easing.type: Easing.BezierSpline
                     easing.bezierCurve: [0.33, 0, 0.25, 1, 1, 1]
                 }
@@ -2749,7 +3241,7 @@ Item {
 
             Behavior on revealProgress {
                 NumberAnimation {
-                    duration: root.targetScreen && root.targetScreen.name === "eDP-1" ? 160 : 210
+                    duration: root.targetScreen && root.targetScreen.name === "eDP-1" ? 80 : 105
                     easing.type: Easing.BezierSpline
                     easing.bezierCurve: [0.33, 0, 0.25, 1, 1, 1]
                 }
@@ -2820,7 +3312,7 @@ Item {
                         x: 0; y: 0; width: 110; height: 30
                         text: "Network"
                         color: root.textColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 14
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 16
                         verticalAlignment: Text.AlignVCenter
                     }
                     Rectangle {
@@ -2831,7 +3323,7 @@ Item {
                         x: parent.width - 126; y: 1; width: 91; height: 28
                         text: root.networkState.wifiEnabled ? "Wi-Fi: On" : "Wi-Fi: Off"
                         color: root.textColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 11
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                         horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
                     }
                     MouseArea {
@@ -2846,15 +3338,16 @@ Item {
                     }
                     Text {
                         x: parent.width - 29; y: 1; width: 28; height: 28
-                        text: "↻"; color: root.textColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 17
+                        text: root.networkScanRequested ? "…" : "↻"; color: root.networkScanRequested ? root.accent : root.textColor
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 19
                         horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
                     }
                     MouseArea {
                         id: networkRefreshMouse
                         x: parent.width - 29; y: 1; width: 28; height: 28
-                        hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: root.refreshNetworkList(true)
+                        enabled: root.networkState.wifiEnabled && !root.networkScanRequested && !wifiScanProcess.running
+                        hoverEnabled: true; cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: root.requestWifiScan()
                     }
 
                     Rectangle {
@@ -2867,7 +3360,7 @@ Item {
                               ? root.networkState.activeSsid
                               : (root.networkState.connected ? (root.networkState.activeConnection || "Connected") : "Not connected")
                         color: root.textColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 13
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                         elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
                     }
                     Text {
@@ -2875,7 +3368,7 @@ Item {
                         text: root.networkState.error ? root.networkState.error
                               : (root.networkState.wifiConnected ? "Wi-Fi connected" : (root.networkState.connected ? "Network connected" : (root.networkState.wifiEnabled ? "Choose a network below" : "Enable Wi-Fi to scan networks")))
                         color: root.networkState.error ? "#f38ba8" : root.emptyColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 10
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 14
                         elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
                     }
 
@@ -2883,7 +3376,7 @@ Item {
                         x: 0; y: 94; width: parent.width; height: 18
                         text: "Available Wi-Fi networks"
                         color: root.textColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 11
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                         verticalAlignment: Text.AlignVCenter
                     }
                     Rectangle {
@@ -2900,7 +3393,7 @@ Item {
                             id: availableNetworkRow
                             property var network: modelData
                             width: availableNetworksList.width
-                            height: 32
+                            height: 36
                             Rectangle {
                                 anchors.fill: parent; radius: 3
                                 color: root.networkSelectedSsid === availableNetworkRow.network.ssid
@@ -2909,21 +3402,26 @@ Item {
                             }
                             Text {
                                 x: 8; y: 0; width: parent.width - 84; height: parent.height
-                                text: (availableNetworkRow.network.secured ? " " : " ") + availableNetworkRow.network.ssid
+                                text: (availableNetworkRow.network.secured
+                                        ? (availableNetworkRow.network.passwordSaved ? "✓ " : "! ")
+                                        : " ")
+                                    + availableNetworkRow.network.ssid
                                 color: root.networkSelectedSsid === availableNetworkRow.network.ssid ? root.accent : root.textColor
-                                font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 11
+                                font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                                 elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
                             }
                             Text {
                                 x: parent.width - 70; y: 0; width: 35; height: parent.height
-                                text: String(availableNetworkRow.network.signal) + "%"
-                                color: root.emptyColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 10
+                                text: availableNetworkRow.network.available === false
+                                      ? "Saved"
+                                      : String(availableNetworkRow.network.signal) + "%"
+                                color: root.emptyColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 14
                                 horizontalAlignment: Text.AlignRight; verticalAlignment: Text.AlignVCenter
                             }
                             Text {
                                 x: parent.width - 31; y: 0; width: 24; height: parent.height
                                 text: availableNetworkRow.network.inUse ? "✓" : ""
-                                color: root.accent; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 13
+                                color: root.accent; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                                 horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
                             }
                             MouseArea {
@@ -2933,7 +3431,7 @@ Item {
                                     root.networkSelectedSsid = availableNetworkRow.network.ssid;
                                     root.networkSelectedSecurity = availableNetworkRow.network.security || "";
                                     root.networkPassword = "";
-                                    if (root.networkSelectedSecurity.length > 0)
+                                    if (root.networkSelectedSecurity.length > 0 && !availableNetworkRow.network.passwordSaved)
                                         networkPasswordFocusTimer.restart();
                                     else
                                         networkPasswordFocusTimer.stop();
@@ -2944,9 +3442,13 @@ Item {
                     Text {
                         x: 0; y: 289; width: parent.width; height: 16
                         text: root.networkSelectedSsid
-                              ? (root.networkSelectedSecurity ? "Password for " + root.networkSelectedSsid : "Selected: " + root.networkSelectedSsid)
+                              ? (root.networkSelectedSecurity
+                                  ? ((root.networkSelectedSaved
+                                      ? (root.networkSelectedPasswordSaved ? "Saved password · " : "No saved password · ")
+                                      : (root.networkSelectedPasswordSaved ? "Saved password · " : "Profile not saved · ")) + root.networkSelectedSsid)
+                                  : "Open network · " + root.networkSelectedSsid)
                               : "Select a network"
-                        color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 10
+                        color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 14
                         elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
                     }
                     Rectangle {
@@ -2961,53 +3463,72 @@ Item {
                         text: root.networkPassword
                         onTextEdited: root.networkPassword = text
                         color: root.textColor; selectionColor: root.accent; selectedTextColor: root.textColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 12
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 14
                         verticalAlignment: TextInput.AlignVCenter
                         echoMode: TextInput.Password
                         selectByMouse: true
                         Keys.onReturnPressed: root.runNetworkAction(["connect", root.networkSelectedSsid, root.networkPassword])
                         Keys.onEnterPressed: root.runNetworkAction(["connect", root.networkSelectedSsid, root.networkPassword])
+                        Keys.onEscapePressed: root.closeAllPopups()
                     }
                     Text {
                         x: 7; y: 306; width: parent.width - 14; height: 30
                         visible: !!root.networkSelectedSsid && !!root.networkSelectedSecurity && !networkPasswordInput.text.length && !networkPasswordInput.activeFocus
-                        text: "Wi-Fi password"
+                        text: root.networkSelectedPasswordSaved ? "Password saved — leave blank to reuse" : "Password not saved — enter it"
                         color: root.emptyColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 12
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 14
                         verticalAlignment: Text.AlignVCenter
                         enabled: false
                     }
                     Rectangle {
-                        x: 0; y: 343; width: (parent.width - 6) / 2; height: 34; radius: 4
+                        x: 0; y: 343; width: (parent.width - 12) / 3; height: 34; radius: 4
                         color: disconnectNetworkMouse.containsMouse ? root.accent : root.groupBg
                     }
                     Text {
-                        x: 0; y: 343; width: (parent.width - 6) / 2; height: 34
-                        text: "Disconnect Wi-Fi"; color: root.textColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 11
+                        x: 0; y: 343; width: (parent.width - 12) / 3; height: 34
+                        text: "Disconnect"; color: root.textColor
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                         horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
                     }
                     MouseArea {
                         id: disconnectNetworkMouse
-                        x: 0; y: 343; width: (parent.width - 6) / 2; height: 34
+                        x: 0; y: 343; width: (parent.width - 12) / 3; height: 34
                         enabled: !!root.networkState.wifiConnected
                         hoverEnabled: true; cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                         onClicked: root.runNetworkAction(["disconnect"])
                     }
                     Rectangle {
-                        x: (parent.width + 6) / 2; y: 343; width: (parent.width - 6) / 2; height: 34; radius: 4
+                        x: (parent.width + 0) / 3; y: 343; width: (parent.width - 12) / 3; height: 34; radius: 4
+                        color: forgetNetworkMouse.containsMouse ? root.accent : root.groupBg
+                        opacity: root.networkSelectedSsid.length > 0 ? 1 : 0.55
+                    }
+                    Text {
+                        x: parent.width / 3; y: 343; width: (parent.width - 12) / 3; height: 34
+                        text: "Forget"; color: root.textColor
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
+                        horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                    }
+                    MouseArea {
+                        id: forgetNetworkMouse
+                        x: parent.width / 3; y: 343; width: (parent.width - 12) / 3; height: 34
+                        enabled: !!root.networkSelectedSsid && !forgetNetworkProcess.running
+                        hoverEnabled: true; cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: root.forgetSelectedWifiNetwork()
+                    }
+                    Rectangle {
+                        x: (parent.width * 2) / 3; y: 343; width: (parent.width - 12) / 3; height: 34; radius: 4
                         color: connectNetworkMouse.containsMouse ? root.accent : root.groupBg
                     }
                     Text {
-                        x: (parent.width + 6) / 2; y: 343; width: (parent.width - 6) / 2; height: 34
+                        x: (parent.width * 2) / 3; y: 343; width: (parent.width - 12) / 3; height: 34
                         text: "Connect"; color: root.textColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 12
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                         horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
                     }
                     MouseArea {
                         id: connectNetworkMouse
-                        x: (parent.width + 6) / 2; y: 343; width: (parent.width - 6) / 2; height: 34
-                        enabled: !!root.networkSelectedSsid
+                        x: (parent.width * 2) / 3; y: 343; width: (parent.width - 12) / 3; height: 34
+                        enabled: !!root.networkSelectedSsid && !networkCommandProcess.running
                         hoverEnabled: true; cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                         onClicked: {
                             root.runNetworkAction(["connect", root.networkSelectedSsid, root.networkPassword]);
@@ -3033,7 +3554,7 @@ Item {
 
             Behavior on revealProgress {
                 NumberAnimation {
-                    duration: root.targetScreen && root.targetScreen.name === "eDP-1" ? 160 : 210
+                    duration: root.targetScreen && root.targetScreen.name === "eDP-1" ? 80 : 105
                     easing.type: Easing.BezierSpline
                     easing.bezierCurve: [0.33, 0, 0.25, 1, 1, 1]
                 }
@@ -3091,7 +3612,7 @@ Item {
                     Text {
                         x: 0; y: 0; width: 112; height: 28
                         text: "Bluetooth"; color: root.textColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 14
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 16
                         verticalAlignment: Text.AlignVCenter
                     }
                     Rectangle {
@@ -3101,7 +3622,7 @@ Item {
                     Text {
                         x: parent.width - 126; y: 1; width: 80; height: 27
                         text: root.bluetoothPowered ? "Power: On" : "Power: Off"
-                        color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 10
+                        color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 14
                         horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
                     }
                     MouseArea {
@@ -3118,7 +3639,7 @@ Item {
                     Text {
                         x: parent.width - 39; y: 1; width: 32; height: 27
                         text: root.bluetoothDiscovering ? "■" : "↻"
-                        color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
+                        color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 17
                         horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
                     }
                     MouseArea {
@@ -3136,7 +3657,7 @@ Item {
                               : (!root.bluetoothPowered ? "Turn Bluetooth on to see devices"
                               : (root.bluetoothDiscovering ? "Scanning for devices…" : "Known and discovered devices"))
                         color: root.bluetoothAvailable && root.bluetoothPowered ? root.emptyColor : root.textColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 10
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 14
                         elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
                     }
 
@@ -3149,7 +3670,7 @@ Item {
                             x: 5; y: 0; width: parent.width - 10; height: 34
                             visible: root.bluetoothDevices.length === 0
                             text: root.bluetoothPowered ? "No devices found yet — press scan" : ""
-                            color: root.emptyColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 10
+                            color: root.emptyColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 14
                             verticalAlignment: Text.AlignVCenter; wrapMode: Text.WordWrap
                         }
                         Column {
@@ -3162,34 +3683,34 @@ Item {
                                 delegate: Item {
                                     id: bluetoothDeviceRow
                                     property var device: modelData
-                                    width: bluetoothDevicesColumn.width; height: 46
+                                    width: bluetoothDevicesColumn.width; height: 54
                                     Rectangle { anchors.fill: parent; radius: 4; color: root.groupBg }
                                     Text {
-                                        x: 7; y: 3; width: parent.width - 91; height: 19
+                                        x: 7; y: 2; width: parent.width - 91; height: 25
                                         text: bluetoothDeviceRow.device.name
-                                        color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 10
+                                        color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 14
                                         elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
                                     }
                                     Text {
-                                        x: 7; y: 23; width: parent.width - 91; height: 16
+                                        x: 7; y: 28; width: parent.width - 91; height: 22
                                         text: bluetoothDeviceRow.device.connected ? "Connected" : (bluetoothDeviceRow.device.paired ? "Paired" : bluetoothDeviceRow.device.address)
                                         color: bluetoothDeviceRow.device.connected ? root.onlineColor : root.emptyColor
-                                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 9
+                                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                                         elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
                                     }
                                     Rectangle {
-                                        x: parent.width - 79; y: 8; width: 72; height: 30; radius: 4
+                                        x: parent.width - 79; y: 12; width: 72; height: 30; radius: 4
                                         color: bluetoothDeviceActionMouse.containsMouse ? root.accent : root.barBg
                                     }
                                     Text {
                                         x: parent.width - 79; y: 8; width: 72; height: 30
                                         text: bluetoothDeviceRow.device.connected ? "Disconnect" : (bluetoothDeviceRow.device.paired ? "Connect" : "Pair")
-                                        color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 9
+                                        color: root.textColor; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                                         horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
                                     }
                                     MouseArea {
                                         id: bluetoothDeviceActionMouse
-                                        x: parent.width - 79; y: 8; width: 72; height: 30
+                                        x: parent.width - 79; y: 12; width: 72; height: 30
                                         enabled: root.bluetoothPowered
                                         hoverEnabled: true; cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                                         onClicked: root.activateBluetoothDevice(bluetoothDeviceRow.device)
@@ -3201,7 +3722,7 @@ Item {
                     Text {
                         x: 0; y: parent.height - 27; width: parent.width; height: 22
                         text: root.bluetoothMessage; color: root.emptyColor
-                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 9
+                        font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15
                         elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
                     }
                 }
@@ -3239,7 +3760,7 @@ Item {
 
             Behavior on revealProgress {
                 NumberAnimation {
-                    duration: 210
+                    duration: 105
                     easing.type: Easing.BezierSpline
                     easing.bezierCurve: [0.33, 0, 0.25, 1, 1, 1]
                 }
@@ -3382,7 +3903,7 @@ Item {
 
             Behavior on revealProgress {
                 NumberAnimation {
-                    duration: 210
+                    duration: 105
                     easing.type: Easing.BezierSpline
                     easing.bezierCurve: [0.33, 0, 0.25, 1, 1, 1]
                 }
@@ -3669,7 +4190,7 @@ Item {
                                 target: workspaceButton
                                 property: "hoverTrailOpacity"
                                 to: 0.0
-                                duration: 150
+                                duration: 75
                                 easing.type: Easing.BezierSpline
                                 easing.bezierCurve: [0.33, 0, 0.25, 1, 1, 1]
                                 onFinished: {
@@ -3756,8 +4277,9 @@ Item {
                     id: batteryMouse
                     anchors.fill: parent
                     hoverEnabled: true
-                    acceptedButtons: Qt.NoButton
-                    cursorShape: Qt.ArrowCursor
+                    acceptedButtons: Qt.LeftButton
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.toggleBatterySettings()
                     onEntered: {
                         batteryCloseTimer.stop();
                         root.calendarExpansionOpen = false;
@@ -3798,10 +4320,13 @@ Item {
                             musicPreviewCloseTimer.restart();
                     }
                     onClicked: {
-                        // Resolve the external mixer state first; this avoids briefly opening
-                        // the Quickshell mixer on top of an already-running pwvucontrol window.
-                        if (!volumeModuleClickProcess.running)
+                        // Always check for an already-open pwvucontrol first, even when music
+                        // metadata is available. The helper exits 42 after closing it; otherwise
+                        // onExited toggles the in-bar player/mixer expansion.
+                        if (!volumeModuleClickProcess.running) {
+                            musicPreviewCloseTimer.stop();
                             volumeModuleClickProcess.running = true;
+                        }
                     }
                     onWheel: {
                         var steps = root.wheelSteps(wheel.angleDelta.y);
@@ -3825,7 +4350,8 @@ Item {
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
                         var shouldOpen = !root.brightnessExpansionOpen;
-                        root.batteryExpansionOpen = false;
+                        root.batterySettingsOpen = false;
+            root.batteryExpansionOpen = false;
                         root.calendarExpansionOpen = false;
                         root.calculatorExpansionOpen = false;
                         root.powerExpansionOpen = false;
@@ -3865,7 +4391,8 @@ Item {
                     anchors.fill: parent
                     onClicked: {
                         var shouldOpen = !root.calculatorExpansionOpen;
-                        root.batteryExpansionOpen = false;
+                        root.batterySettingsOpen = false;
+            root.batteryExpansionOpen = false;
                         root.calendarExpansionOpen = false;
                         root.powerExpansionOpen = false;
                         root.brightnessExpansionOpen = false;
@@ -3892,7 +4419,8 @@ Item {
                             root.calendarExpansionOpen = false;
                         } else {
                             batteryCloseTimer.stop();
-                            root.batteryExpansionOpen = false;
+                            root.batterySettingsOpen = false;
+            root.batteryExpansionOpen = false;
                             root.calculatorExpansionOpen = false;
                             root.powerExpansionOpen = false;
                             root.brightnessExpansionOpen = false;
@@ -3926,7 +4454,8 @@ Item {
                     anchors.fill: parent
                     onClicked: {
                         var shouldOpen = !root.networkExpansionOpen;
-                        root.batteryExpansionOpen = false;
+                        root.batterySettingsOpen = false;
+            root.batteryExpansionOpen = false;
                         root.calendarExpansionOpen = false;
                         root.calculatorExpansionOpen = false;
                         root.powerExpansionOpen = false;
@@ -3956,7 +4485,8 @@ Item {
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
                         var shouldOpen = !root.bluetoothExpansionOpen;
-                        root.batteryExpansionOpen = false;
+                        root.batterySettingsOpen = false;
+            root.batteryExpansionOpen = false;
                         root.calendarExpansionOpen = false;
                         root.calculatorExpansionOpen = false;
                         root.powerExpansionOpen = false;
@@ -3965,7 +4495,7 @@ Item {
                         root.musicPreviewOpen = false;
                         root.networkExpansionOpen = false;
                         root.bluetoothExpansionOpen = shouldOpen;
-                        if (shouldOpen && !root.bluetoothAvailable)
+                        if (shouldOpen && (root.maxSaverActive || !root.bluetoothAvailable))
                             bluetoothRefreshTimer.restart();
                     }
                 }
@@ -3980,7 +4510,8 @@ Item {
                     anchors.fill: parent
                     onClicked: {
                         var shouldOpen = !root.powerExpansionOpen;
-                        root.batteryExpansionOpen = false;
+                        root.batterySettingsOpen = false;
+            root.batteryExpansionOpen = false;
                         root.calendarExpansionOpen = false;
                         root.calculatorExpansionOpen = false;
                         root.brightnessExpansionOpen = false;
@@ -3996,167 +4527,5 @@ Item {
 
     }
 
-    // Passive, animated on-screen display. It is deliberately outside the bar's
-    // input mask: the OSD is visible but does not steal pointer clicks from apps.
-    Item {
-        id: osdToast
-        width: 300
-        height: root.osdMode === "volume" ? 88 : 78
-        x: (root.width - width) / 2
-        // Keep every OSD (layout, Caps Lock, and volume) centered in the
-        // lower half of the monitor: the toast's center sits at 75% screen height.
-        y: Math.round(root.height * 0.75 - height / 2)
-        opacity: root.osdVisible ? 1 : 0
-        scale: root.osdVisible ? 1 : 0.96
-        visible: opacity > 0.01
-        z: 10000
 
-        Behavior on opacity {
-            NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
-        }
-        Behavior on y {
-            NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
-        }
-        Behavior on scale {
-            NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
-        }
-
-        Rectangle {
-            anchors.fill: parent
-            radius: 10
-            color: root.barBg
-            border.width: 1
-            border.color: root.groupBg
-        }
-
-        // Volume OSD
-        Row {
-            visible: root.osdMode === "volume"
-            x: 17
-            y: 12
-            width: parent.width - 34
-            height: 36
-            spacing: 12
-            Text {
-                width: 32
-                height: parent.height
-                text: root.volumeIcon
-                color: root.volumeState === "muted" ? root.emptyColor : root.accent
-                font.family: "JetBrainsMono Nerd Font"
-                font.pixelSize: 24
-                verticalAlignment: Text.AlignVCenter
-                horizontalAlignment: Text.AlignHCenter
-            }
-            Column {
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: 1
-                Text {
-                    text: "Volume"
-                    color: root.textColor
-                    opacity: 0.72
-                    font.family: "JetBrainsMono Nerd Font"
-                    font.pixelSize: 11
-                }
-                Text {
-                    text: root.volumeState === "muted" ? "Muted" : root.volumePercent + "%"
-                    color: root.textColor
-                    font.family: "JetBrainsMono Nerd Font"
-                    font.pixelSize: 18
-                }
-            }
-        }
-        Rectangle {
-            visible: root.osdMode === "volume"
-            x: 17
-            y: 63
-            width: parent.width - 34
-            height: 5
-            radius: 3
-            color: root.groupBg
-            Rectangle {
-                width: parent.width * (root.volumeState === "muted" ? 0 : Math.max(0, Math.min(100, root.volumePercent)) / 100)
-                height: parent.height
-                radius: 3
-                color: root.accent
-                Behavior on width { NumberAnimation { duration: 90; easing.type: Easing.OutCubic } }
-            }
-        }
-
-        // Keyboard layout OSD
-        Row {
-            visible: root.osdMode === "layout"
-            x: 18
-            y: 9
-            width: parent.width - 36
-            height: parent.height - 18
-            spacing: 16
-            Text {
-                width: 72
-                height: parent.height
-                text: root.languageShort.toUpperCase()
-                color: root.textColor
-                font.family: "JetBrainsMono Nerd Font"
-                font.pixelSize: 28
-                font.bold: true
-                verticalAlignment: Text.AlignVCenter
-                horizontalAlignment: Text.AlignHCenter
-            }
-            Column {
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: 3
-                Text {
-                    text: "Keyboard Layout"
-                    color: root.textColor
-                    opacity: 0.72
-                    font.family: "JetBrainsMono Nerd Font"
-                    font.pixelSize: 11
-                }
-                Text {
-                    text: root.languageFields.length > 1 ? root.languageFields[1] : root.languageShort.toUpperCase()
-                    color: root.textColor
-                    font.family: "JetBrainsMono Nerd Font"
-                    font.pixelSize: 14
-                    elide: Text.ElideRight
-                    width: 176
-                }
-            }
-        }
-
-        // Caps Lock OSD
-        Row {
-            visible: root.osdMode === "caps"
-            x: 18
-            y: 8
-            width: parent.width - 36
-            height: parent.height - 16
-            spacing: 16
-            Text {
-                width: 72
-                height: parent.height
-                text: "⇪"
-                color: root.osdLastCapsLockState === "yes" ? root.accent : root.textColor
-                font.family: "JetBrainsMono Nerd Font"
-                font.pixelSize: 30
-                verticalAlignment: Text.AlignVCenter
-                horizontalAlignment: Text.AlignHCenter
-            }
-            Column {
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: 3
-                Text {
-                    text: "Caps Lock"
-                    color: root.textColor
-                    opacity: 0.72
-                    font.family: "JetBrainsMono Nerd Font"
-                    font.pixelSize: 11
-                }
-                Text {
-                    text: root.osdLastCapsLockState === "yes" ? "ON" : "OFF"
-                    color: root.textColor
-                    font.family: "JetBrainsMono Nerd Font"
-                    font.pixelSize: 18
-                }
-            }
-        }
-    }
 }
