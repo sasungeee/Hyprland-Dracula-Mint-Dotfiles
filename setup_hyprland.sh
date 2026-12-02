@@ -62,7 +62,7 @@ if [ $? -eq 0 ]; then
 
             # Instalation of the additional software packages
 
-            sudo pacman -Sy syncthing telegram-desktop discord chromium wine winetricks kolourpaint vivaldi krita audacity kdiskmark gamescope mangohud qemu-full obsidian libreoffice-still kdenlive steam qbittorrent zerotier-one v4l2loopback-dkms realtime-privileges reaper qgraphctl
+            sudo pacman -Sy syncthing telegram-desktop discord chromium wine winetricks kolourpaint vivaldi krita audacity kdiskmark gamescope mangohud qemu-full obsidian libreoffice-still kdenlive steam qbittorrent zerotier-one v4l2loopback-dkms realtime-privileges qgraphctl
             
             mkdir ~/ElyPrismLauncher/
             curl -L https://github.com/ElyPrismLauncher/Launcher/releases/latest/download/PineconeMC-Linux-x86_64.AppImage -o ~/ElyPrismLauncher/PineconeMC-Linux-x86_64.AppImage
@@ -71,6 +71,9 @@ if [ $? -eq 0 ]; then
             flatpak install flathub com.viber.Viber org.onlyoffice.desktopeditors ru.linux_gaming.PortProton -y
 
             flatpak install flathub com.obsproject.Studio com.obsproject.Studio.Plugin.CompositeBlur com.obsproject.Studio.Plugin.MuteFilter com.obsproject.Studio.Plugin.AitumMultistream com.obsproject.Studio.Plugin.OBSVkCapture -y
+
+            wget https://github.com/sasungeee/vstvoice/releases/latest/download/vstvoice.flatpak
+            flatpak install --user --bundle ./vstvoice.flatpak
 
             sudo usermod -aG audio,realtime $USER
 
