@@ -73,7 +73,7 @@ hl.on("hyprland.start", function ()
 
   hl.exec_cmd("bash ~/.config/hypr/battery.sh")
 
-  hl.exec_cmd("bash ~/.config/hypr/reaper-autolink.sh")
+  hl.exec_cmd("flatpak run io.github.sasungeee.vstvoice")
   hl.exec_cmd("qpwgraph")
 
 end)
@@ -221,9 +221,6 @@ hl.bind("ALT + SPACE", hl.dsp.exec_cmd(menu))
 hl.bind(mainMod .. " + SHIFT + C", hl.dsp.exec_cmd("hyprpicker -n"))
 
 hl.bind(mainMod .. " + PERIOD", hl.dsp.exec_cmd('rofi -modi emoji -show emoji -kb-secondary-copy "" -kb-custom-1 Ctrl+c -theme ~/.config/rofi/launchers/type-7/style-2.rasi'))
-
-hl.bind("ALT + F4", hl.dsp.exec_cmd("~/.config/rofi/rofi-power-menu-alt-f4.sh"))
-hl.bind("ALT + 4", hl.dsp.exec_cmd("~/.config/rofi/rofi-power-menu-alt-f4.sh"))
 
 -- hl.bind("Caps_Lock", hl.dsp.exec_cmd("swayosd-client --caps-lock"), { release = true, ignore_mods = true })
 
@@ -456,7 +453,7 @@ hl.window_rule({
 
 hl.window_rule({
     name = "windowrule-18",
-    match = { class = "REAPER" },
+    match = { class = "io.github.sasungeee.vstvoice" },
     workspace = 10,
     scrolling_width = 0.85
 })
